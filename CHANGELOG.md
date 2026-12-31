@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.2 — 2026-12-31
+
+- Support the experimental 8.x versions of the game, where the TOT column did not appear.
+  The same download still works on 7.29. Tested on 7.29.0 and 8.5.0.
+- Fix the TOT colours, which now run from red (lowest) to green (highest) as intended. Before,
+  Manage and the dropship picker showed every total in the same yellow, and Recruit copied the
+  colour of another column.
+- If a future game update changes one soldier screen, only that screen loses its TOT column
+  instead of the whole mod being turned off.
+- `SoldierTotalStats.log` now records the game version and what is missing when a screen
+  cannot be extended.
+
 ## 1.0.1 — 2026-11-26
 
 - Fix a crash when opening the Soldiers screen on game version 7.29, whose TextMeshPro

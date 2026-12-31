@@ -1,118 +1,167 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
 using Artitas;
+using Common;
+using Common.Content;
 using Common.Utilities.Comparers;
 using HarmonyLib;
-using Strategy.UI.Elements.Soldiers;
-using Xenonauts.Common.Util.Comparers;
-using Xenonauts.Strategy.UI;
 
 namespace SoldierTotalStats;
 
-// One header patch, one "screen opened" patch and one row patch per soldier list.
-// Colours are relative to the soldiers listed on that screen, so they reset when it opens.
-
-// --- Soldier picker (filling a dropship / strike team slot) ---
-
-[HarmonyPatch(typeof(SoldierSelectionElement), nameof(SoldierSelectionElement.OnCreate))]
-public static class SelectionHeaderPatch
+// Nothing here carries [HarmonyPatch], so the game's own PatchAll call on the mod finds nothing to do:
+// it runs while the game is still starting, and one missing target would make it drop every patch.
+// SoldierTotalStatsLifecycle calls Install instead, once a campaign's world is being created.
+internal static class Patches
 {
-    public const string Screen = "soldier picker";
+    private const string ComparerName = "Xenonauts.Common.Util.Comparers.StrategyActorComparer";
 
-    [HarmonyPostfix]
-    public static void Postfix(SoldierSelectionElement __instance) =>
-        TotalColumn.AddHeader(__instance, __instance.columnToggles, "_controllers", Screen);
-}
+    private static readonly HashSet<MethodBase> Patched = new HashSet<MethodBase>();
+    private static SoldierList[] _active = Array.Empty<SoldierList>();
+    private static FieldInfo _sortField, _sortOrder;
 
-[HarmonyPatch(typeof(SoldierSelectionElement), nameof(SoldierSelectionElement.OnEnter))]
-public static class SelectionEnterPatch
-{
-    [HarmonyPrefix]
-    public static void Prefix() => TotalColors.Clear(SelectionHeaderPatch.Screen);
-}
+    public static bool SortingAvailable { get; private set; }
 
-[HarmonyPatch(typeof(SoldierSelectionRowController), "OnSetTarget")]
-public static class SelectionRowPatch
-{
-    [HarmonyPostfix]
-    public static void Postfix(SoldierSelectionRowController __instance) =>
-        TotalColumn.UpdateRow(__instance.braveryText, __instance.reflexesText, __instance.Target?.X, SelectionHeaderPatch.Screen);
-}
+    // Patching compiles the soldier screens, which since game 8.x reads the game's colour palette. If
+    // that file is not loaded yet the read fails, and .NET never retries it: the game's own soldier
+    // screens would stay broken until a restart. So never patch without it.
+    private static bool PaletteLoaded() =>
+        AssetReference.ContentManager.IsLoaded(Constants.Assets.MASTER_COLOR_PALETTE.Descriptor);
 
-// --- Soldiers > Manage ---
-
-[HarmonyPatch(typeof(SoldiersManageElement), nameof(SoldiersManageElement.OnCreate))]
-public static class ManageHeaderPatch
-{
-    public const string Screen = "manage soldiers";
-
-    [HarmonyPostfix]
-    public static void Postfix(SoldiersManageElement __instance) =>
-        TotalColumn.AddHeader(__instance, __instance.columnToggles, "_soldierControllers", Screen);
-}
-
-[HarmonyPatch(typeof(SoldiersManageElement), nameof(SoldiersManageElement.OnEnter))]
-public static class ManageEnterPatch
-{
-    [HarmonyPrefix]
-    public static void Prefix() => TotalColors.Clear(ManageHeaderPatch.Screen);
-}
-
-[HarmonyPatch(typeof(SoldierInfoRowController), "OnSetTarget")]
-public static class ManageRowPatch
-{
-    [HarmonyPostfix]
-    public static void Postfix(SoldierInfoRowController __instance) =>
-        TotalColumn.UpdateRow(__instance.braveryText, __instance.reflexesText, __instance.Target?.X, ManageHeaderPatch.Screen);
-}
-
-// --- Soldiers > Recruit ---
-
-[HarmonyPatch(typeof(SoldiersRecruitElement), nameof(SoldiersRecruitElement.OnCreate))]
-public static class RecruitHeaderPatch
-{
-    public const string Screen = "recruit soldiers";
-
-    [HarmonyPostfix]
-    public static void Postfix(SoldiersRecruitElement __instance) =>
-        TotalColumn.AddHeader(__instance, __instance.columnToggles, "_soldierControllers", Screen);
-}
-
-[HarmonyPatch(typeof(SoldiersRecruitElement), nameof(SoldiersRecruitElement.OnEnter))]
-public static class RecruitEnterPatch
-{
-    [HarmonyPrefix]
-    public static void Prefix() => TotalColors.Clear(RecruitHeaderPatch.Screen);
-}
-
-[HarmonyPatch(typeof(SoldierRecruitmentRowController), "OnSetTarget")]
-public static class RecruitRowPatch
-{
-    [HarmonyPostfix]
-    public static void Postfix(SoldierRecruitmentRowController __instance) =>
-        TotalColumn.UpdateRow(__instance.braveryText, __instance.reflexesText, __instance.Target, RecruitHeaderPatch.Screen);
-}
-
-// Sorting by total is scoped to comparers whose sort field was set by our header,
-// so sorting by any of the game's own columns is unaffected.
-[HarmonyPatch(typeof(StrategyActorComparer), nameof(StrategyActorComparer.Compare))]
-public static class StrategyActorComparerPatch
-{
-    [HarmonyPrefix]
-    public static bool Prefix(StrategyActorComparer __instance, Entity x, Entity y, ref int __result)
+    // Returns false when it is too early; nothing has been touched then and it can be called again.
+    public static bool Install(Harmony harmony)
     {
-        if (__instance.sortField != TotalStats.TotalSortField)
-            return true;
-        if (Equals(x, y))
-            __result = 0;
-        else if (x == null)
-            __result = 1;
-        else if (y == null)
-            __result = -1;
-        else
+        if (!PaletteLoaded())
         {
-            __result = __instance.sortOrder * TotalStats.Compute(x).CompareTo(TotalStats.Compute(y));
-            if (__result == 0)
-                __result = EntityNameComparer.Default.Compare(x, y);
+            ModLog.Warn("the game's colour palette is not loaded; no TOT column for now");
+            return false;
         }
-        return false;
+        Patched.Clear();
+        SortingAvailable = Try("sorting by total", () => InstallSorting(harmony));
+        _active = SoldierList.All.Where(list => Try(list.Label, () => InstallList(harmony, list))).ToArray();
+        return true;
+    }
+
+    private static bool Try(string what, Func<bool> install)
+    {
+        try
+        {
+            if (!install())
+                return false;
+            ModLog.Info($"{what}: ready");
+            return true;
+        }
+        catch (Exception e)
+        {
+            ModLog.Warn($"{what}: not available: {e}");
+            return false;
+        }
+    }
+
+    private static bool InstallList(Harmony harmony, SoldierList list)
+    {
+        var missing = list.Resolve();
+        if (missing.Count > 0)
+        {
+            ModLog.Warn($"{list.Label}: no TOT column, this game version has no {string.Join(", ", missing)}");
+            foreach (var line in list.Describe())
+                ModLog.Warn("  " + line);
+            return false;
+        }
+        if (!list.CanSort)
+            ModLog.Warn($"{list.Label}: the TOT column cannot be sorted in this game version");
+
+        // The row patch goes first: without it there must be no header either.
+        Patch(harmony, list.OnSetTarget, postfix: nameof(RowPostfix));
+        Patch(harmony, list.OnCreate, postfix: nameof(CreatePostfix));
+        if (list.OnEnter != null)
+            Patch(harmony, list.OnEnter, prefix: nameof(EnterPrefix));
+        return true;
+    }
+
+    private static bool InstallSorting(Harmony harmony)
+    {
+        var type = SoldierList.FindType(ComparerName);
+        var compare = type == null ? null : SoldierList.FindMethod(type, "Compare", 2);
+        _sortField = type == null ? null : AccessTools.Field(type, "sortField");
+        _sortOrder = type == null ? null : AccessTools.Field(type, "sortOrder");
+        if (compare == null || _sortField == null || _sortOrder == null || !_sortField.FieldType.IsEnum
+            || compare.GetParameters().Any(p => p.ParameterType != typeof(Entity)))
+        {
+            ModLog.Warn("sorting by total: the game's soldier comparer has changed; the TOT column will not be sortable");
+            return false;
+        }
+        Patch(harmony, compare, prefix: nameof(ComparePrefix));
+        return true;
+    }
+
+    // Two lists can share an inherited method; patching it once is enough.
+    private static void Patch(Harmony harmony, MethodInfo target, string prefix = null, string postfix = null)
+    {
+        if (!Patched.Add(target))
+            return;
+        harmony.Patch(target, Own(prefix), Own(postfix));
+    }
+
+    private static HarmonyMethod Own(string name) =>
+        name == null ? null : new HarmonyMethod(AccessTools.Method(typeof(Patches), name));
+
+    private static SoldierList ListOfElement(object element) =>
+        Array.Find(_active, list => list.Element.IsInstanceOfType(element));
+
+    private static SoldierList ListOfRow(object row) =>
+        Array.Find(_active, list => list.Row.IsInstanceOfType(row));
+
+    private static void CreatePostfix(object __instance)
+    {
+        var list = ListOfElement(__instance);
+        if (list != null)
+            TotalColumn.AddHeader(list, __instance);
+    }
+
+    // Colours are relative to the soldiers listed on that screen, so they reset when it opens.
+    private static void EnterPrefix(object __instance)
+    {
+        var list = ListOfElement(__instance);
+        if (list != null)
+            TotalColors.Clear(list.Label);
+    }
+
+    private static void RowPostfix(object __instance)
+    {
+        var list = ListOfRow(__instance);
+        if (list != null && list.HeaderAdded)
+            TotalColumn.UpdateRow(list, __instance);
+    }
+
+    // Only takes over for comparers whose sort field was set by our header, so sorting by any of
+    // the game's own columns is unaffected.
+    private static bool ComparePrefix(object __instance, Entity __0, Entity __1, ref int __result)
+    {
+        try
+        {
+            if (Convert.ToInt32(_sortField.GetValue(__instance)) != TotalStats.TotalSortField)
+                return true;
+            __result = CompareTotals(__0, __1, (int)_sortOrder.GetValue(__instance));
+            return false;
+        }
+        catch (Exception e)
+        {
+            ModLog.WarnOnce("sorting by total", e);
+            return true;
+        }
+    }
+
+    private static int CompareTotals(Entity x, Entity y, int order)
+    {
+        if (Equals(x, y))
+            return 0;
+        if (x == null)
+            return 1;
+        if (y == null)
+            return -1;
+        int result = order * TotalStats.Compute(x).CompareTo(TotalStats.Compute(y));
+        return result != 0 ? result : EntityNameComparer.Default.Compare(x, y);
     }
 }

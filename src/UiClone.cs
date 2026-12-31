@@ -111,7 +111,7 @@ internal static class UiClone
         }
 
         StaticTextTooltip prefab = null;
-        foreach (var creator in UnityEngine.Object.FindObjectsOfType<StaticTextTooltipCreator>(true))
+        foreach (var creator in Resources.FindObjectsOfTypeAll<StaticTextTooltipCreator>())
         {
             if (creator != null && creator.Tooltip != null)
             {

@@ -41,7 +41,7 @@ Then enable the mod in the game's mod list and restart.
 - **Not compatible with [Soldier Total Column](https://steamcommunity.com/sharedfiles/filedetails/?id=3726627096)**,
   which adds a similar column to the Manage and Recruit screens. Enable only one of them; the
   game warns you if both are on.
-- Tested with Xenonauts 2 version 7.28.0.
+- Tested with Xenonauts 2 versions 7.29.0 and 8.5.0.
 - Text is English only (the column is labelled TOT).
 
 ## Troubleshooting
